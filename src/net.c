@@ -1,11 +1,9 @@
-/**
- * @file net.c
- * @brief Socket helpers and the line reader. See net.h.
+/*
+ * net.c - Socket helpers and the LineReader. See net.h.
  */
 #include "net.h"
 
 #include <errno.h>
-#include <limits.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <stdio.h>
@@ -17,169 +15,219 @@
 
 #include "log.h"
 
-int net_listen(uint16_t port)
+/* ---------------------------------------------------------------------
+ * Opening connections
+ * ------------------------------------------------------------------ */
+
+int create_server_socket(uint16_t port)
 {
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) {
+    /* 1. socket(): create the socket. AF_INET = IPv4, SOCK_STREAM = TCP. */
+    int server_socket = socket(AF_INET, SOCK_STREAM, 0);
+    if (server_socket < 0) {
         LOG_ERROR("socket: %s", strerror(errno));
         return -1;
     }
 
-    /* Lets the server restart right away instead of waiting for the old
-     * port to be released by the operating system. */
-    int yes = 1;
-    if (setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof yes) != 0) {
-        LOG_WARN("setsockopt(SO_REUSEADDR): %s", strerror(errno));
-    }
+    /* Allow restarting the server right away on the same port, instead
+     * of waiting about a minute for the operating system to free it. */
+    int enable = 1;
+    setsockopt(server_socket, SOL_SOCKET, SO_REUSEADDR, &enable, sizeof enable);
 
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof addr);
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_ANY);
-    addr.sin_port = htons(port);
+    /* 2. bind(): attach the socket to our port, on every network
+     *    interface (INADDR_ANY), so other computers can connect too. */
+    struct sockaddr_in address;
+    memset(&address, 0, sizeof address);
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_ANY);
+    address.sin_port = htons(port); /* htons: to network byte order */
 
-    if (bind(fd, (struct sockaddr *)&addr, sizeof addr) != 0) {
-        LOG_ERROR("bind port %u: %s", (unsigned)port, strerror(errno));
-        close(fd);
+    if (bind(server_socket, (struct sockaddr *)&address, sizeof address) != 0) {
+        LOG_ERROR("cannot use port %u: %s", (unsigned)port, strerror(errno));
+        close(server_socket);
         return -1;
     }
-    if (listen(fd, CHAT_BACKLOG) != 0) {
+
+    /* 3. listen(): start accepting connection requests. */
+    if (listen(server_socket, CONNECTION_QUEUE_LENGTH) != 0) {
         LOG_ERROR("listen: %s", strerror(errno));
-        close(fd);
+        close(server_socket);
         return -1;
     }
-    return fd;
+    return server_socket;
 }
 
-int net_connect(const char *host, uint16_t port)
+int connect_to_server(const char *host, uint16_t port)
 {
-    char port_str[8];
-    snprintf(port_str, sizeof port_str, "%u", (unsigned)port);
+    char port_text[8];
+    snprintf(port_text, sizeof port_text, "%u", (unsigned)port);
 
+    /* getaddrinfo turns a host name such as "localhost" into one or more
+     * addresses we can connect to. */
     struct addrinfo hints;
     memset(&hints, 0, sizeof hints);
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_family = AF_UNSPEC;     /* IPv4 or IPv6 */
+    hints.ai_socktype = SOCK_STREAM; /* TCP          */
 
-    struct addrinfo *results = NULL;
-    int rc = getaddrinfo(host, port_str, &hints, &results);
-    if (rc != 0) {
-        LOG_ERROR("cannot resolve %s: %s", host, gai_strerror(rc));
+    struct addrinfo *addresses = NULL;
+    int error = getaddrinfo(host, port_text, &hints, &addresses);
+    if (error != 0) {
+        LOG_ERROR("cannot find host %s: %s", host, gai_strerror(error));
         return -1;
     }
 
-    int fd = -1;
-    for (struct addrinfo *ai = results; ai != NULL; ai = ai->ai_next) {
-        fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
-        if (fd < 0) {
+    /* Try each address until one works. */
+    int client_socket = -1;
+    for (struct addrinfo *a = addresses; a != NULL; a = a->ai_next) {
+        client_socket = socket(a->ai_family, a->ai_socktype, a->ai_protocol);
+        if (client_socket < 0) {
             continue;
         }
-        if (connect(fd, ai->ai_addr, ai->ai_addrlen) == 0) {
-            break;
+        if (connect(client_socket, a->ai_addr, a->ai_addrlen) == 0) {
+            break; /* connected */
         }
-        close(fd);
-        fd = -1;
+        close(client_socket);
+        client_socket = -1;
     }
-    freeaddrinfo(results);
-
-    if (fd < 0) {
-        LOG_ERROR("cannot connect to %s:%u", host, (unsigned)port);
-    }
-    return fd;
+    freeaddrinfo(addresses);
+    return client_socket;
 }
 
-int net_send_all(int fd, const char *buf, size_t len)
+/* ---------------------------------------------------------------------
+ * Sending
+ * ------------------------------------------------------------------ */
+
+bool send_all_bytes(int socket, const char *data, size_t size)
 {
-    while (len > 0) {
-        ssize_t n = send(fd, buf, len, 0);
-        if (n < 0) {
+    while (size > 0) {
+        ssize_t sent = send(socket, data, size, 0);
+        if (sent < 0) {
             if (errno == EINTR) {
-                continue;
+                continue; /* interrupted by a signal: just try again */
             }
-            return -1;
+            return false;
         }
-        buf += n;
-        len -= (size_t)n;
+        data += sent; /* move past what was sent */
+        size -= (size_t)sent;
     }
-    return 0;
+    return true;
 }
 
-int net_send_line(int fd, const char *line)
+bool send_line(int socket, const char *line)
 {
-    if (net_send_all(fd, line, strlen(line)) != 0) {
-        return -1;
-    }
-    return net_send_all(fd, "\n", 1);
+    return send_all_bytes(socket, line, strlen(line)) && send_all_bytes(socket, "\n", 1);
 }
 
-bool net_parse_port(const char *text, uint16_t *out)
+bool parse_port(const char *text, uint16_t *port)
 {
-    if (text == NULL || *text == '\0' || out == NULL) {
+    if (text == NULL || *text == '\0' || port == NULL) {
         return false;
     }
     char *end = NULL;
     errno = 0;
     long value = strtol(text, &end, 10);
+    /* *end != '\0' means there were non-digits, like "80x". */
     if (errno != 0 || *end != '\0' || value < 1 || value > 65535) {
         return false;
     }
-    *out = (uint16_t)value;
+    *port = (uint16_t)value;
     return true;
 }
 
-void lr_init(LineReader *reader)
+/* ---------------------------------------------------------------------
+ * Receiving
+ * ------------------------------------------------------------------ */
+
+void line_reader_init(LineReader *reader)
 {
-    reader->len = 0;
-    reader->discarding = false;
+    reader->length = 0;
+    reader->skipping_long_line = false;
 }
 
-/* Remove the first n bytes from the buffer. */
-static void consume(LineReader *reader, size_t n)
+/* Remove the first count bytes from the reader's buffer. */
+static void remove_from_buffer(LineReader *reader, size_t count)
 {
-    memmove(reader->buf, reader->buf + n, reader->len - n);
-    reader->len -= n;
+    memmove(reader->buffer, reader->buffer + count, reader->length - count);
+    reader->length -= count;
 }
 
-LrStatus lr_read_line(LineReader *reader, int fd, char *out, size_t cap)
+/* Wait for more bytes from the socket and add them to the buffer. */
+static ReadResult fill_buffer(LineReader *reader, int socket)
 {
     for (;;) {
-        char *newline = memchr(reader->buf, '\n', reader->len);
+        ssize_t received = recv(socket, reader->buffer + reader->length,
+                                sizeof reader->buffer - reader->length, 0);
+        if (received > 0) {
+            reader->length += (size_t)received;
+            return READ_OK;
+        }
+        if (received == 0) {
+            return READ_CLOSED; /* recv() returns 0 when the other side closed */
+        }
+        if (errno != EINTR) {
+            return READ_ERROR;
+        }
+    }
+}
+
+ReadResult read_line(LineReader *reader, int socket, char *line_out)
+{
+    for (;;) {
+        /* Is there a complete line in the buffer already? */
+        char *newline = memchr(reader->buffer, '\n', reader->length);
         if (newline != NULL) {
-            size_t line_len = (size_t)(newline - reader->buf);
-            size_t text_len = line_len;
-            if (text_len > 0 && reader->buf[text_len - 1] == '\r') {
-                text_len--;
+            size_t line_length = (size_t)(newline - reader->buffer);
+            size_t text_length = line_length;
+            if (text_length > 0 && reader->buffer[text_length - 1] == '\r') {
+                text_length--; /* Windows-style "\r\n" line ending */
             }
-            bool was_discarding = reader->discarding;
-            reader->discarding = false;
-            if (was_discarding || text_len > CHAT_LINE_MAX || text_len >= cap) {
-                consume(reader, line_len + 1);
-                return LR_TOO_LONG;
+
+            bool too_long = reader->skipping_long_line || text_length > MAX_LINE_LENGTH;
+            if (!too_long) {
+                memcpy(line_out, reader->buffer, text_length);
+                line_out[text_length] = '\0';
             }
-            memcpy(out, reader->buf, text_len);
-            out[text_len] = '\0';
-            consume(reader, line_len + 1);
-            return LR_LINE;
+            remove_from_buffer(reader, line_length + 1); /* +1 for the '\n' */
+            reader->skipping_long_line = false;
+            return too_long ? READ_TOO_LONG : READ_OK;
         }
 
-        if (reader->len == sizeof reader->buf) {
-            /* Buffer full and still no newline: the line is too long.
-             * Drop what we have and skip until the next newline. */
-            reader->discarding = true;
-            reader->len = 0;
+        /* Buffer full but still no '\n': the line is too long to keep.
+         * Throw the bytes away and skip everything until the next '\n',
+         * instead of writing past the end of the buffer. */
+        if (reader->length == sizeof reader->buffer) {
+            reader->skipping_long_line = true;
+            reader->length = 0;
         }
 
-        ssize_t n = recv(fd, reader->buf + reader->len,
-                         sizeof reader->buf - reader->len, 0);
-        if (n == 0) {
-            return LR_EOF;
+        ReadResult result = fill_buffer(reader, socket);
+        if (result != READ_OK) {
+            return result;
         }
-        if (n < 0) {
+    }
+}
+
+ReadResult read_bytes(LineReader *reader, int socket, char *data_out, size_t size)
+{
+    /* First use the bytes that already arrived together with the line
+     * before them and are still waiting in the buffer. */
+    size_t from_buffer = (reader->length < size) ? reader->length : size;
+    memcpy(data_out, reader->buffer, from_buffer);
+    remove_from_buffer(reader, from_buffer);
+
+    /* Then read the rest directly from the socket. */
+    size_t received_total = from_buffer;
+    while (received_total < size) {
+        ssize_t received = recv(socket, data_out + received_total, size - received_total, 0);
+        if (received == 0) {
+            return READ_CLOSED;
+        }
+        if (received < 0) {
             if (errno == EINTR) {
                 continue;
             }
-            return LR_ERROR;
+            return READ_ERROR;
         }
-        reader->len += (size_t)n;
+        received_total += (size_t)received;
     }
+    return READ_OK;
 }

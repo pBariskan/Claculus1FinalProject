@@ -1,13 +1,17 @@
-/**
- * @file net.h
- * @brief Thin wrappers over BSD sockets: listen, connect, send, read lines.
+/*
+ * net.h - Small helpers around sockets (network connections).
  *
- * TCP is a byte stream, not a message stream: one send() on one side can
- * arrive as several recv() calls on the other, or several sends as one
- * recv. LineReader rebuilds whole lines from that stream.
+ * A socket is one end of a connection between two programs. Whatever one
+ * side writes into it with send(), the other side reads with recv().
+ * We use TCP, which guarantees that bytes arrive complete and in order.
+ *
+ * One thing TCP does NOT do is keep messages apart: if the client sends
+ * "hello\n" and then "bye\n", the server may receive "hel", then
+ * "lo\nbye\n". The LineReader below collects the incoming bytes and hands
+ * them out again one complete line at a time.
  */
-#ifndef CHAT_NET_H
-#define CHAT_NET_H
+#ifndef NET_H
+#define NET_H
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -19,45 +23,53 @@
 extern "C" {
 #endif
 
-/** Open a TCP socket listening on @p port on all interfaces. -1 on error. */
-int net_listen(uint16_t port);
+/* Server side: create a socket that waits for connections on port.
+ * Returns the socket, or -1 on error. */
+int create_server_socket(uint16_t port);
 
-/** Connect to @p host:@p port (name or IP). -1 on error. */
-int net_connect(const char *host, uint16_t port);
+/* Client side: connect to host:port (host can be a name or an IP).
+ * Returns the socket, or -1 on error. */
+int connect_to_server(const char *host, uint16_t port);
 
-/** Send all @p len bytes, retrying partial writes. 0 on success, -1 on error. */
-int net_send_all(int fd, const char *buf, size_t len);
+/* Send exactly size bytes. send() may send only part of the data in one
+ * call, so this keeps calling it until everything is out.
+ * Returns true on success. */
+bool send_all_bytes(int socket, const char *data, size_t size);
 
-/** Send @p line followed by '\n'. 0 on success, -1 on error. */
-int net_send_line(int fd, const char *line);
+/* Send a line of text followed by '\n'. Returns true on success. */
+bool send_line(int socket, const char *line);
 
-/** Parse a decimal port number 1..65535. False on anything else. */
-bool net_parse_port(const char *text, uint16_t *out);
+/* Turn text such as "5555" into a port number (1-65535).
+ * Returns false if the text is not a valid port. */
+bool parse_port(const char *text, uint16_t *port);
 
 typedef enum {
-    LR_LINE,     /**< a complete line was written to the output */
-    LR_TOO_LONG, /**< a line longer than CHAT_LINE_MAX was dropped */
-    LR_EOF,      /**< the peer closed the connection */
-    LR_ERROR     /**< recv() failed */
-} LrStatus;
+    READ_OK,       /* got a complete line (or all requested bytes)     */
+    READ_TOO_LONG, /* the line was longer than MAX_LINE_LENGTH; skipped */
+    READ_CLOSED,   /* the other side closed the connection             */
+    READ_ERROR     /* the connection failed                            */
+} ReadResult;
 
-/** Per-connection buffer that splits a byte stream into lines. */
+/* Remembers bytes that arrived but do not form a complete line yet.
+ * Use one LineReader per connection. */
 typedef struct {
-    char buf[CHAT_LINE_MAX + 2]; /* room for the text plus "\r\n" */
-    size_t len;
-    bool discarding; /* inside an over-long line, skipping to its end */
+    char buffer[MAX_LINE_LENGTH + 2]; /* room for the text plus "\r\n" */
+    size_t length;                    /* how many bytes are in buffer   */
+    bool skipping_long_line;          /* throwing away a too-long line  */
 } LineReader;
 
-void lr_init(LineReader *reader);
+void line_reader_init(LineReader *reader);
 
-/**
- * Read the next line from @p fd into @p out (without "\n" or "\r\n").
- * @p cap must be at least CHAT_LINE_MAX + 1.
- */
-LrStatus lr_read_line(LineReader *reader, int fd, char *out, size_t cap);
+/* Read the next line into line_out, without the "\n" (or "\r\n").
+ * line_out must have room for MAX_LINE_LENGTH + 1 characters. */
+ReadResult read_line(LineReader *reader, int socket, char *line_out);
+
+/* Read exactly size raw bytes (the contents of a file) into data_out.
+ * Bytes already waiting in the reader's buffer are used first. */
+ReadResult read_bytes(LineReader *reader, int socket, char *data_out, size_t size);
 
 #ifdef __cplusplus
 }
 #endif
 
-#endif /* CHAT_NET_H */
+#endif /* NET_H */

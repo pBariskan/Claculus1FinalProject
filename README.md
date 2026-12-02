@@ -1,9 +1,9 @@
 # C-Chat
 
 A multi-user chat that runs in the terminal, written in C11 with POSIX
-sockets and threads. One server, any number of clients (up to 32 at once);
-everyone in the room sees public messages, and users can send private
-messages to each other.
+sockets and threads. One server, up to 32 users at once. Everyone sees
+public messages, users can send private messages to each other, and they
+can send files (up to 10 MB) to each other.
 
 ```
 $ ./build/chat_client 127.0.0.1 5555 alice
@@ -63,6 +63,7 @@ instead of `127.0.0.1`.
 | `any text` | send to everyone |
 | `/nick <name>` | change your name (1–16 letters, digits, `_` or `-`) |
 | `/msg <name> <text>` | private message |
+| `/send <name> <file>` | send a file (max 10 MB); the receiver finds it in `downloads/` |
 | `/list` | who is online |
 | `/help` | list commands |
 | `/quit` (or Ctrl-D) | leave |
@@ -76,10 +77,12 @@ Lines starting with `*` come from the server, `!` marks an error, and
 ctest --test-dir build --output-on-failure
 ```
 
-- **Unit tests** (GoogleTest): input parsing and validation, the client
-  table including a concurrency stress test, port parsing and line framing.
+- **Unit tests** (GoogleTest): input parsing and validation, the user
+  list including a test with 8 threads at once, port parsing, splitting the
+  byte stream into lines, and reading file bytes.
 - **End-to-end test** (`tests/end_to_end.sh`): starts a real server and two
-  clients and checks that public and private messages arrive.
+  clients, checks that public and private messages arrive, and sends a
+  200 KB file and compares it byte by byte.
 
 Every push runs the same build and tests on Linux and macOS through GitHub
 Actions (`.github/workflows/ci.yml`).
@@ -88,15 +91,15 @@ Actions (`.github/workflows/ci.yml`).
 
 ```
 include/        public headers (one per module)
-  config.h        limits and defaults (#define, overridable with -D)
+  config.h        all limits and defaults as #define constants
   log.h           logging macros
-  protocol.h      user input -> Command (no networking: easy to test)
-  client_list.h   thread-safe table of connected users
-  net.h           socket helpers and the line reader
+  protocol.h      user input -> checked Command (no networking: easy to test)
+  client_list.h   list of connected users, protected by a mutex
+  net.h           socket helpers, reading lines and file bytes
 src/
   protocol.c  client_list.c  net.c    -> library "chatcore"
-  server.c                            -> chat_server
-  client.c                            -> chat_client
+  server.c        -> chat_server (one thread per user)
+  client.c        -> chat_client (one thread types, one thread listens)
 tests/          GoogleTest unit tests + end-to-end script
 docs/design.md  design decisions and the alternatives we rejected
 ```

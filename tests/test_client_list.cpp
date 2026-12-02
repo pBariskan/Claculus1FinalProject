@@ -1,5 +1,6 @@
-// Unit tests for client_list.c. Real socket pairs stand in for network
-// connections, so broadcasts can be checked by reading the other end.
+// Tests for client_list.c. A socketpair() is two sockets already connected
+// to each other: we give one end to the list and read the other end to
+// see what the list sent.
 #include <gtest/gtest.h>
 
 #include <sys/socket.h>
@@ -15,168 +16,172 @@ namespace {
 
 class ClientListTest : public ::testing::Test {
 protected:
-    void SetUp() override { cl_init(&list); }
+    void SetUp() override { client_list_init(&list); }
 
     void TearDown() override
     {
-        cl_destroy(&list);
-        for (int fd : fds) {
-            close(fd);
+        client_list_destroy(&list);
+        for (int s : open_sockets) {
+            close(s);
         }
     }
 
-    // Returns {server end, test end} of a connected socket pair.
-    std::pair<int, int> make_pair()
+    // Returns {end given to the list, end the test reads}.
+    std::pair<int, int> make_connection()
     {
-        int sv[2];
-        EXPECT_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, sv), 0);
-        fds.push_back(sv[0]);
-        fds.push_back(sv[1]);
-        return {sv[0], sv[1]};
+        int ends[2];
+        EXPECT_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, ends), 0);
+        open_sockets.push_back(ends[0]);
+        open_sockets.push_back(ends[1]);
+        return {ends[0], ends[1]};
     }
 
-    // Reads whatever is waiting on fd (non-blocking peek after a send).
-    static std::string drain(int fd)
+    // Everything that is waiting on the socket right now (does not wait).
+    static std::string received(int s)
     {
-        char buf[1024];
-        ssize_t n = recv(fd, buf, sizeof buf, MSG_DONTWAIT);
-        return n > 0 ? std::string(buf, static_cast<size_t>(n)) : std::string();
+        char buffer[1024];
+        ssize_t n = recv(s, buffer, sizeof buffer, MSG_DONTWAIT);
+        return n > 0 ? std::string(buffer, static_cast<size_t>(n)) : std::string();
     }
 
     std::string name_of(int id)
     {
-        char name[CHAT_NAME_MAX + 1];
-        EXPECT_TRUE(cl_get_name(&list, id, name, sizeof name));
+        char name[MAX_NAME_LENGTH + 1];
+        EXPECT_TRUE(client_list_get_name(&list, id, name, sizeof name));
         return name;
     }
 
     ClientList list;
-    std::vector<int> fds;
+    std::vector<int> open_sockets;
 };
 
 }  // namespace
 
-TEST_F(ClientListTest, AddGivesGuestNames)
+TEST_F(ClientListTest, NewUsersGetGuestNames)
 {
-    int a = cl_add(&list, 100);
-    int b = cl_add(&list, 101);
-    EXPECT_EQ(a, 0);
-    EXPECT_EQ(b, 1);
+    int a = client_list_add(&list, 100);
+    int b = client_list_add(&list, 101);
     EXPECT_EQ(name_of(a), "guest0");
     EXPECT_EQ(name_of(b), "guest1");
-    EXPECT_EQ(cl_count(&list), 2u);
+    EXPECT_EQ(client_list_count(&list), 2u);
 }
 
-TEST_F(ClientListTest, FullListRefusesNewClients)
+TEST_F(ClientListTest, FullServerRefusesNewUsers)
 {
-    for (int i = 0; i < CHAT_MAX_CLIENTS; i++) {
-        ASSERT_EQ(cl_add(&list, 100 + i), i);
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+        ASSERT_EQ(client_list_add(&list, 100 + i), i);
     }
-    EXPECT_EQ(cl_add(&list, 999), -1);
+    EXPECT_EQ(client_list_add(&list, 999), -1);
 }
 
-TEST_F(ClientListTest, RemovedSlotIsReused)
+TEST_F(ClientListTest, FreedSlotIsReused)
 {
-    cl_add(&list, 100);
-    int b = cl_add(&list, 101);
-    cl_remove(&list, b);
-    EXPECT_EQ(cl_count(&list), 1u);
-    EXPECT_EQ(cl_add(&list, 102), b);
+    client_list_add(&list, 100);
+    int b = client_list_add(&list, 101);
+    client_list_remove(&list, b);
+    EXPECT_EQ(client_list_count(&list), 1u);
+    EXPECT_EQ(client_list_add(&list, 102), b);
 }
 
-TEST_F(ClientListTest, RenameRejectsDuplicatesCaseInsensitively)
+TEST_F(ClientListTest, NamesAreUniqueIgnoringCase)
 {
-    int a = cl_add(&list, 100);
-    int b = cl_add(&list, 101);
-    EXPECT_EQ(cl_rename(&list, a, "Alice"), CL_OK);
-    EXPECT_EQ(cl_rename(&list, b, "alice"), CL_NAME_TAKEN);
-    EXPECT_EQ(cl_rename(&list, a, "ALICE"), CL_OK);  // renaming yourself is fine
+    int a = client_list_add(&list, 100);
+    int b = client_list_add(&list, 101);
+    EXPECT_EQ(client_list_rename(&list, a, "Alice"), RENAME_OK);
+    EXPECT_EQ(client_list_rename(&list, b, "alice"), RENAME_NAME_TAKEN);
+    EXPECT_EQ(client_list_rename(&list, a, "ALICE"), RENAME_OK);  // own name: fine
     EXPECT_EQ(name_of(a), "ALICE");
 }
 
-TEST_F(ClientListTest, GuestNameSkipsNamesAlreadyTaken)
+TEST_F(ClientListTest, GuestNameAvoidsNamesAlreadyTaken)
 {
-    int a = cl_add(&list, 100);
-    ASSERT_EQ(cl_rename(&list, a, "guest1"), CL_OK);
-    int b = cl_add(&list, 101);  // slot 1 would be "guest1"
+    int a = client_list_add(&list, 100);
+    ASSERT_EQ(client_list_rename(&list, a, "guest1"), RENAME_OK);
+    int b = client_list_add(&list, 101);  // slot 1 would normally be "guest1"
     EXPECT_NE(name_of(b), "guest1");
 }
 
 TEST_F(ClientListTest, InvalidIdsAreHandled)
 {
-    char name[CHAT_NAME_MAX + 1];
-    EXPECT_FALSE(cl_get_name(&list, -1, name, sizeof name));
-    EXPECT_FALSE(cl_get_name(&list, CHAT_MAX_CLIENTS, name, sizeof name));
-    EXPECT_FALSE(cl_get_name(&list, 3, name, sizeof name));  // unused slot
-    EXPECT_EQ(cl_rename(&list, 3, "bob"), CL_INVALID);
-    cl_remove(&list, -5);  // must not crash
+    char name[MAX_NAME_LENGTH + 1];
+    EXPECT_FALSE(client_list_get_name(&list, -1, name, sizeof name));
+    EXPECT_FALSE(client_list_get_name(&list, MAX_CLIENTS, name, sizeof name));
+    EXPECT_FALSE(client_list_get_name(&list, 3, name, sizeof name));  // free slot
+    EXPECT_EQ(client_list_rename(&list, 3, "bob"), RENAME_INVALID);
+    client_list_remove(&list, -5);  // must not crash
 }
 
-TEST_F(ClientListTest, NamesListsEveryone)
+TEST_F(ClientListTest, AllNames)
 {
-    int a = cl_add(&list, 100);
-    int b = cl_add(&list, 101);
-    cl_rename(&list, a, "alice");
-    cl_rename(&list, b, "bob");
-    char out[64];
-    cl_names(&list, out, sizeof out);
-    EXPECT_STREQ(out, "alice, bob");
+    client_list_rename(&list, client_list_add(&list, 100), "alice");
+    client_list_rename(&list, client_list_add(&list, 101), "bob");
+    char names[64];
+    client_list_all_names(&list, names, sizeof names);
+    EXPECT_STREQ(names, "alice, bob");
 }
 
-TEST_F(ClientListTest, NamesTruncatesSafely)
+TEST_F(ClientListTest, AllNamesNeverCutsANameInHalf)
 {
-    cl_add(&list, 100);
-    cl_add(&list, 101);
-    char out[10];
-    cl_names(&list, out, sizeof out);
-    EXPECT_STREQ(out, "guest0");  // "guest0, guest1" does not fit
+    client_list_add(&list, 100);
+    client_list_add(&list, 101);
+    char names[10];
+    client_list_all_names(&list, names, sizeof names);
+    EXPECT_STREQ(names, "guest0");  // "guest0, guest1" does not fit
 }
 
-TEST_F(ClientListTest, BroadcastSkipsSender)
+TEST_F(ClientListTest, SendToAllSkipsTheSender)
 {
-    auto [s1, t1] = make_pair();
-    auto [s2, t2] = make_pair();
-    int a = cl_add(&list, s1);
-    cl_add(&list, s2);
+    auto [alice_socket, alice_reads] = make_connection();
+    auto [bob_socket, bob_reads] = make_connection();
+    int alice = client_list_add(&list, alice_socket);
+    client_list_add(&list, bob_socket);
 
-    cl_broadcast(&list, a, "hello");
-    EXPECT_EQ(drain(t1), "");
-    EXPECT_EQ(drain(t2), "hello\n");
+    client_list_send_to_all(&list, alice, "hello");
+    EXPECT_EQ(received(alice_reads), "");
+    EXPECT_EQ(received(bob_reads), "hello\n");
 }
 
-TEST_F(ClientListTest, SendToNameReachesOnlyThatClient)
+TEST_F(ClientListTest, SendToOneReachesOnlyThatUser)
 {
-    auto [s1, t1] = make_pair();
-    auto [s2, t2] = make_pair();
-    cl_add(&list, s1);
-    int b = cl_add(&list, s2);
-    cl_rename(&list, b, "bob");
+    auto [alice_socket, alice_reads] = make_connection();
+    auto [bob_socket, bob_reads] = make_connection();
+    client_list_add(&list, alice_socket);
+    client_list_rename(&list, client_list_add(&list, bob_socket), "bob");
 
-    EXPECT_TRUE(cl_send_to_name(&list, "BOB", "psst"));
-    EXPECT_FALSE(cl_send_to_name(&list, "nobody", "psst"));
-    EXPECT_EQ(drain(t1), "");
-    EXPECT_EQ(drain(t2), "psst\n");
+    EXPECT_TRUE(client_list_send_to_one(&list, "BOB", "psst"));
+    EXPECT_FALSE(client_list_send_to_one(&list, "nobody", "psst"));
+    EXPECT_EQ(received(alice_reads), "");
+    EXPECT_EQ(received(bob_reads), "psst\n");
 }
 
-// Many threads adding and removing at once must never lose or duplicate
-// a slot. Without the mutex this test fails or crashes intermittently.
-TEST_F(ClientListTest, ConcurrentAddRemoveKeepsCountConsistent)
+TEST_F(ClientListTest, SendFileSendsHeaderThenBytes)
 {
-    constexpr int kThreads = 8;
-    constexpr int kRounds = 2000;
+    auto [bob_socket, bob_reads] = make_connection();
+    client_list_rename(&list, client_list_add(&list, bob_socket), "bob");
+
+    const char data[] = {'a', '\n', '\0', 'b'};  // any bytes, even '\0' and '\n'
+    EXPECT_TRUE(client_list_send_file(&list, "bob", "alice", "x.bin", data, sizeof data));
+    EXPECT_EQ(received(bob_reads), std::string("/file alice x.bin 4\n") + std::string(data, 4));
+    EXPECT_FALSE(client_list_send_file(&list, "nobody", "alice", "x.bin", data, sizeof data));
+}
+
+// Many threads adding and removing users at once must never lose or
+// double-count a slot. Without the mutex this test fails or crashes.
+TEST_F(ClientListTest, ManyThreadsAtOnce)
+{
     std::vector<std::thread> threads;
-    for (int t = 0; t < kThreads; t++) {
+    for (int t = 0; t < 8; t++) {
         threads.emplace_back([this] {
-            for (int r = 0; r < kRounds; r++) {
-                int id = cl_add(&list, 100);
-                if (id >= 0) {
-                    cl_remove(&list, id);
+            for (int round = 0; round < 2000; round++) {
+                int id = client_list_add(&list, 100);
+                if (id != -1) {
+                    client_list_remove(&list, id);
                 }
             }
         });
     }
-    for (auto &th : threads) {
-        th.join();
+    for (auto &thread : threads) {
+        thread.join();
     }
-    EXPECT_EQ(cl_count(&list), 0u);
+    EXPECT_EQ(client_list_count(&list), 0u);
 }

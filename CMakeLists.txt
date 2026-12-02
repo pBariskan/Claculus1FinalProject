@@ -13,7 +13,8 @@ endif()
 
 option(CHAT_BUILD_TESTS "Build the unit and end-to-end tests" ON)
 
-# POSIX sockets, threads and flockfile need this with strict C11.
+# Strict C11 hides the POSIX functions we use (sockets, threads, flockfile);
+# these definitions make them visible again.
 add_compile_definitions($<$<COMPILE_LANGUAGE:C>:_POSIX_C_SOURCE=200809L>)
 if(APPLE)
   # On macOS, _POSIX_C_SOURCE hides a few BSD extras the socket headers use.
@@ -22,7 +23,7 @@ endif()
 
 find_package(Threads REQUIRED)
 
-# --- core library: everything except the two main() functions ----------
+# --- chatcore: the code shared by the server, the client and the tests ---
 add_library(chatcore STATIC
   src/protocol.c
   src/client_list.c
@@ -65,7 +66,7 @@ if(CHAT_BUILD_TESTS)
   include(GoogleTest)
   gtest_discover_tests(chat_tests)
 
-  # End-to-end: real server, two real clients, one message between them.
+  # End-to-end: real server, two real clients, messages and a file between them.
   add_test(NAME end_to_end
     COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/end_to_end.sh
             $<TARGET_FILE:chat_server> $<TARGET_FILE:chat_client>)

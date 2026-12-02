@@ -1,75 +1,92 @@
-/**
- * @file protocol.h
- * @brief Turns one line typed by a user into a validated Command.
+/*
+ * protocol.h - Understanding what a user typed.
  *
- * This module does no networking and no I/O, so it can be unit tested on
- * its own. Everything a user sends passes through protocol_parse() before
- * the server acts on it: this is where untrusted input is checked.
+ * Every line that arrives at the server goes through parse_command() first.
+ * It checks the line and turns it into a Command struct. The rest of the
+ * server only ever works with a checked Command, never with raw text, so
+ * all input validation lives in this one module.
  *
- * Grammar (one command per line):
- *   <text>               say <text> to everyone
- *   /nick <name>         change your name
- *   /msg <name> <text>   private message
- *   /list                list connected users
- *   /help                show the commands
- *   /quit                leave the chat
+ * This module does not use the network at all, which makes it easy to test.
+ *
+ * The commands (one per line):
+ *
+ *   <text>                         send <text> to everyone
+ *   /nick <name>                   change your name
+ *   /msg <name> <text>             private message to one user
+ *   /list                          show who is online
+ *   /help                          show the commands
+ *   /quit                          leave the chat
+ *   /file <name> <filename> <size> a file follows: exactly <size> bytes
+ *                                  come right after this line
+ *
+ * The user never types /file directly: the client types it for them when
+ * they use "/send <name> <path>" (see client.c).
  */
-#ifndef CHAT_PROTOCOL_H
-#define CHAT_PROTOCOL_H
+#ifndef PROTOCOL_H
+#define PROTOCOL_H
 
 #include <stdbool.h>
+#include <stddef.h>
 
 #include "config.h"
 
 #ifdef __cplusplus
-extern "C" {
+extern "C" { /* lets the C++ test files call these C functions */
 #endif
 
-/** What the user asked for. */
+/* What the user wants to do. */
 typedef enum {
-    CMD_SAY,
-    CMD_NICK,
-    CMD_MSG,
-    CMD_LIST,
-    CMD_HELP,
-    CMD_QUIT
+    CMD_SAY,  /* message to everyone  */
+    CMD_NICK, /* change name          */
+    CMD_MSG,  /* private message      */
+    CMD_LIST, /* who is online        */
+    CMD_HELP, /* show commands        */
+    CMD_QUIT, /* leave                */
+    CMD_FILE  /* a file is following  */
 } CommandType;
 
-/** Result of parsing one line. Everything except PARSE_OK is a user error. */
+/* Result of parse_command(). Everything except PARSE_OK is a user mistake. */
 typedef enum {
     PARSE_OK,
-    PARSE_EMPTY,
-    PARSE_TOO_LONG,
+    PARSE_EMPTY_LINE,
+    PARSE_LINE_TOO_LONG,
     PARSE_UNKNOWN_COMMAND,
     PARSE_MISSING_ARGUMENT,
-    PARSE_INVALID_NAME
-} ParseStatus;
+    PARSE_INVALID_NAME,
+    PARSE_INVALID_FILENAME,
+    PARSE_INVALID_FILE_SIZE
+} ParseResult;
 
-/** A parsed command. Unused fields are empty strings. */
+/* A checked command. Fields a command does not use are left empty/zero. */
 typedef struct {
     CommandType type;
-    char target[CHAT_NAME_MAX + 1]; /**< name for /nick and /msg */
-    char text[CHAT_LINE_MAX + 1];   /**< message for say and /msg */
+    char target_name[MAX_NAME_LENGTH + 1];  /* /nick, /msg, /file */
+    char text[MAX_LINE_LENGTH + 1];         /* say, /msg          */
+    char filename[MAX_FILENAME_LENGTH + 1]; /* /file              */
+    size_t file_size;                       /* /file              */
 } Command;
 
-/**
- * Parse one line (without its newline) into @p out.
- * Leading and trailing whitespace is ignored; message text is sanitized.
- * @p out is only meaningful when the result is PARSE_OK.
- */
-ParseStatus protocol_parse(const char *line, Command *out);
+/* Check one line (without its '\n') and fill in *command.
+ * *command is only meaningful when the result is PARSE_OK. */
+ParseResult parse_command(const char *line, Command *command);
 
-/** True if @p name is 1..CHAT_NAME_MAX characters of [A-Za-z0-9_-]. */
-bool protocol_valid_name(const char *name);
+/* A name is 1 to MAX_NAME_LENGTH letters, digits, '_' or '-'. */
+bool is_valid_name(const char *name);
 
-/** Replace every control character in @p text with '?', in place. */
-void protocol_sanitize(char *text);
+/* A file name is 1 to MAX_FILENAME_LENGTH letters, digits, '.', '_' or
+ * '-', and does not start with '.'. This blocks names like "../secret"
+ * that would let a sender write outside the downloads folder. */
+bool is_valid_filename(const char *filename);
 
-/** Human-readable explanation of a parse status, for error replies. */
-const char *protocol_status_str(ParseStatus status);
+/* Replace characters such as ESC or BEL with '?', so nobody can send
+ * codes that clear or recolor other people's terminals. */
+void remove_control_characters(char *text);
+
+/* A short explanation of a ParseResult, sent back to the user. */
+const char *parse_error_message(ParseResult result);
 
 #ifdef __cplusplus
 }
 #endif
 
-#endif /* CHAT_PROTOCOL_H */
+#endif /* PROTOCOL_H */

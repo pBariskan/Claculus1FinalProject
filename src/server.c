@@ -1,13 +1,19 @@
-/**
- * @file server.c
- * @brief Chat server: accepts connections and runs one thread per client.
+/*
+ * server.c - The chat server.
  *
  * Usage: chat_server [port]
  *
- * The main thread only waits in accept(). Each accepted client gets its
- * own handler thread that reads lines, parses them with protocol_parse()
- * and answers. Shared state (who is online) lives in a ClientList, whose
- * mutex keeps the handler threads from corrupting it.
+ * HOW SEVERAL USERS ARE SERVED AT THE SAME TIME (threads):
+ *
+ *   main thread         waits for new connections (accept) and, for each
+ *                       one, starts a new thread running handle_client().
+ *   handle_client()     one per user, all running in parallel. Each one
+ *                       waits for its own user's lines, checks them with
+ *                       parse_command() and acts on them.
+ *
+ * So while one thread is busy receiving a file from alice, other threads
+ * keep serving bob and carol. The only thing the threads share is the
+ * ClientList, which protects itself with a mutex (see client_list.h).
  */
 #include <errno.h>
 #include <pthread.h>
@@ -24,229 +30,280 @@
 #include "net.h"
 #include "protocol.h"
 
-/** Everything a handler thread needs, owned by that thread. */
+/* Everything one handle_client() thread needs to know. */
 typedef struct {
-    ClientList *clients;
-    int id;
-    int fd;
+    ClientList *client_list; /* shared by all threads        */
+    int id;                  /* this user's slot in the list */
+    int socket;              /* connection to this user      */
+    LineReader reader;       /* collects this user's lines   */
 } Session;
 
-static const char *const HELP_LINES[] = {
+static const char *const HELP_TEXT[] = {
     "* Commands:",
     "*   <text>              message everyone",
     "*   /nick <name>        change your name",
     "*   /msg <name> <text>  private message",
+    "*   /send <name> <file> send a file",
     "*   /list               who is online",
     "*   /help               this help",
     "*   /quit               leave",
 };
 
-/* Send a line to this session only. Failures surface on the next read. */
-static void reply(const Session *s, const char *line)
+/* Send a line to this session's user only. */
+static void reply(Session *session, const char *line)
 {
-    (void)net_send_line(s->fd, line);
+    send_line(session->socket, line);
 }
 
-static void handle_say(const Session *s, const char *me, const Command *cmd)
+/* ---------------------------------------------------------------------
+ * One function per command. "my_name" is the sender's current name.
+ * ------------------------------------------------------------------ */
+
+static void handle_say(Session *session, const char *my_name, const Command *command)
 {
-    char out[CHAT_OUT_MAX];
-    snprintf(out, sizeof out, "[%s] %s", me, cmd->text);
-    cl_broadcast(s->clients, s->id, out);
+    char line[MAX_OUTPUT_LENGTH];
+    snprintf(line, sizeof line, "[%s] %s", my_name, command->text);
+    client_list_send_to_all(session->client_list, session->id, line);
 }
 
-static void handle_nick(const Session *s, const char *me, const Command *cmd)
+static void handle_nick(Session *session, const char *my_name, const Command *command)
 {
-    char out[CHAT_OUT_MAX];
-    switch (cl_rename(s->clients, s->id, cmd->target)) {
-    case CL_OK:
-        snprintf(out, sizeof out, "* %s is now known as %s", me, cmd->target);
-        cl_broadcast(s->clients, -1, out);
-        LOG_INFO("%s renamed to %s", me, cmd->target);
+    char line[MAX_OUTPUT_LENGTH];
+    switch (client_list_rename(session->client_list, session->id, command->target_name)) {
+    case RENAME_OK:
+        snprintf(line, sizeof line, "* %s is now known as %s", my_name, command->target_name);
+        client_list_send_to_all(session->client_list, -1, line);
+        LOG_INFO("%s renamed to %s", my_name, command->target_name);
         break;
-    case CL_NAME_TAKEN:
-        snprintf(out, sizeof out, "! The name %s is taken", cmd->target);
-        reply(s, out);
+    case RENAME_NAME_TAKEN:
+        snprintf(line, sizeof line, "! The name %s is taken", command->target_name);
+        reply(session, line);
         break;
-    case CL_INVALID:
-        reply(s, "! Invalid name");
+    case RENAME_INVALID:
+        reply(session, "! Invalid name");
         break;
     }
 }
 
-static void handle_msg(const Session *s, const char *me, const Command *cmd)
+static void handle_msg(Session *session, const char *my_name, const Command *command)
 {
-    char out[CHAT_OUT_MAX];
-    snprintf(out, sizeof out, "[PM from %s] %s", me, cmd->text);
-    if (cl_send_to_name(s->clients, cmd->target, out)) {
-        snprintf(out, sizeof out, "[PM to %s] %s", cmd->target, cmd->text);
+    char line[MAX_OUTPUT_LENGTH];
+    snprintf(line, sizeof line, "[PM from %s] %s", my_name, command->text);
+
+    if (client_list_send_to_one(session->client_list, command->target_name, line)) {
+        snprintf(line, sizeof line, "[PM to %s] %s", command->target_name, command->text);
     } else {
-        snprintf(out, sizeof out, "! No user named %s", cmd->target);
+        snprintf(line, sizeof line, "! No user named %s", command->target_name);
     }
-    reply(s, out);
+    reply(session, line);
 }
 
-static void handle_list(const Session *s)
+static void handle_list(Session *session)
 {
-    char names[CHAT_OUT_MAX - 16];
-    char out[CHAT_OUT_MAX];
-    cl_names(s->clients, names, sizeof names);
-    snprintf(out, sizeof out, "* Online (%zu): %s", cl_count(s->clients), names);
-    reply(s, out);
+    char names[MAX_OUTPUT_LENGTH - 32];
+    char line[MAX_OUTPUT_LENGTH];
+    client_list_all_names(session->client_list, names, sizeof names);
+    snprintf(line, sizeof line, "* Online (%zu): %s",
+             client_list_count(session->client_list), names);
+    reply(session, line);
 }
 
-/**
- * Act on one parsed command.
- * @return false when the client asked to leave.
- */
-static bool dispatch(const Session *s, const Command *cmd)
+/* The "/file" line has arrived; the file's bytes come right after it.
+ * Returns false if the connection broke while receiving. */
+static bool handle_file(Session *session, const char *my_name, const Command *command)
 {
-    char me[CHAT_NAME_MAX + 1];
-    if (!cl_get_name(s->clients, s->id, me, sizeof me)) {
-        return false; /* slot vanished: cannot happen while we own it */
+    /* Room for the whole file. +1 so that malloc never gets 0 for an
+     * empty file (malloc(0) may return NULL). */
+    char *data = malloc(command->file_size + 1);
+    if (data == NULL) {
+        LOG_ERROR("out of memory for a %zu byte file", command->file_size);
+        return false; /* we cannot skip the bytes, so end the connection */
     }
 
-    switch (cmd->type) {
+    /* Always read the bytes first, even if the receiver does not exist:
+     * otherwise they would be mistaken for chat lines afterwards. */
+    if (read_bytes(&session->reader, session->socket, data, command->file_size) != READ_OK) {
+        free(data);
+        return false;
+    }
+
+    char line[MAX_OUTPUT_LENGTH];
+    if (client_list_send_file(session->client_list, command->target_name, my_name,
+                              command->filename, data, command->file_size)) {
+        snprintf(line, sizeof line, "* Sent %s (%zu bytes) to %s",
+                 command->filename, command->file_size, command->target_name);
+        LOG_INFO("%s sent %s (%zu bytes) to %s", my_name, command->filename,
+                 command->file_size, command->target_name);
+    } else {
+        snprintf(line, sizeof line, "! No user named %s", command->target_name);
+    }
+    reply(session, line);
+    free(data);
+    return true;
+}
+
+/* Run one command. Returns false when the connection should end. */
+static bool run_command(Session *session, const Command *command)
+{
+    char my_name[MAX_NAME_LENGTH + 1];
+    client_list_get_name(session->client_list, session->id, my_name, sizeof my_name);
+
+    switch (command->type) {
     case CMD_SAY:
-        handle_say(s, me, cmd);
-        break;
+        handle_say(session, my_name, command);
+        return true;
     case CMD_NICK:
-        handle_nick(s, me, cmd);
-        break;
+        handle_nick(session, my_name, command);
+        return true;
     case CMD_MSG:
-        handle_msg(s, me, cmd);
-        break;
+        handle_msg(session, my_name, command);
+        return true;
     case CMD_LIST:
-        handle_list(s);
-        break;
+        handle_list(session);
+        return true;
     case CMD_HELP:
-        for (size_t i = 0; i < sizeof HELP_LINES / sizeof HELP_LINES[0]; i++) {
-            reply(s, HELP_LINES[i]);
+        for (size_t i = 0; i < sizeof HELP_TEXT / sizeof HELP_TEXT[0]; i++) {
+            reply(session, HELP_TEXT[i]);
         }
-        break;
+        return true;
+    case CMD_FILE:
+        return handle_file(session, my_name, command);
     case CMD_QUIT:
-        reply(s, "* Bye!");
+        reply(session, "* Bye!");
         return false;
     }
     return true;
 }
 
-static void *client_thread(void *arg)
+/* ---------------------------------------------------------------------
+ * The thread that serves one user from connect to disconnect
+ * ------------------------------------------------------------------ */
+
+static void *handle_client(void *argument)
 {
-    Session session = *(Session *)arg;
-    free(arg);
+    Session *session = argument;
+    char name[MAX_NAME_LENGTH + 1];
+    char line[MAX_OUTPUT_LENGTH];
 
-    char name[CHAT_NAME_MAX + 1] = "?";
-    char out[CHAT_OUT_MAX];
-    cl_get_name(session.clients, session.id, name, sizeof name);
+    client_list_get_name(session->client_list, session->id, name, sizeof name);
+    snprintf(line, sizeof line, "* Welcome, %s! Type /help for commands.", name);
+    reply(session, line);
+    snprintf(line, sizeof line, "* %s joined", name);
+    client_list_send_to_all(session->client_list, session->id, line);
+    LOG_INFO("%s connected", name);
 
-    snprintf(out, sizeof out, "* Welcome, %s! Type /help for commands.", name);
-    reply(&session, out);
-    snprintf(out, sizeof out, "* %s joined", name);
-    cl_broadcast(session.clients, session.id, out);
-    LOG_INFO("%s connected (slot %d)", name, session.id);
-
-    LineReader reader;
-    lr_init(&reader);
-    char line[CHAT_LINE_MAX + 1];
-    bool running = true;
-
-    while (running) {
-        LrStatus status = lr_read_line(&reader, session.fd, line, sizeof line);
-        if (status == LR_EOF || status == LR_ERROR) {
+    /* Read and handle lines until the user quits or disconnects. */
+    char input[MAX_LINE_LENGTH + 1];
+    bool keep_going = true;
+    while (keep_going) {
+        ReadResult read_result = read_line(&session->reader, session->socket, input);
+        if (read_result == READ_CLOSED || read_result == READ_ERROR) {
             break;
         }
-        if (status == LR_TOO_LONG) {
-            reply(&session, "! Message too long");
+        if (read_result == READ_TOO_LONG) {
+            reply(session, "! Message too long");
             continue;
         }
 
-        Command cmd;
-        ParseStatus parsed = protocol_parse(line, &cmd);
-        if (parsed == PARSE_EMPTY) {
-            continue;
+        Command command;
+        ParseResult parse_result = parse_command(input, &command);
+        if (parse_result == PARSE_OK) {
+            keep_going = run_command(session, &command);
+        } else if (strncmp(input, "/file ", 6) == 0) {
+            /* A bad /file header: we do not know how many file bytes
+             * follow, so we cannot tell where the next line starts.
+             * The only safe choice is to end the connection. */
+            snprintf(line, sizeof line, "! %s", parse_error_message(parse_result));
+            reply(session, line);
+            keep_going = false;
+        } else if (parse_result != PARSE_EMPTY_LINE) {
+            snprintf(line, sizeof line, "! %s", parse_error_message(parse_result));
+            reply(session, line);
         }
-        if (parsed != PARSE_OK) {
-            snprintf(out, sizeof out, "! %s", protocol_status_str(parsed));
-            reply(&session, out);
-            continue;
-        }
-        running = dispatch(&session, &cmd);
     }
 
-    /* Read the current name: the user may have renamed since joining. */
-    cl_get_name(session.clients, session.id, name, sizeof name);
-    cl_remove(session.clients, session.id);
-    close(session.fd);
-    snprintf(out, sizeof out, "* %s left", name);
-    cl_broadcast(session.clients, -1, out);
+    /* Clean up. Read the name again: the user may have renamed. */
+    client_list_get_name(session->client_list, session->id, name, sizeof name);
+    client_list_remove(session->client_list, session->id);
+    close(session->socket);
+    snprintf(line, sizeof line, "* %s left", name);
+    client_list_send_to_all(session->client_list, -1, line);
     LOG_INFO("%s disconnected", name);
+
+    free(session); /* allocated by start_client_thread() */
     return NULL;
 }
 
-/* Hand a freshly accepted socket to a new detached thread. */
-static void start_session(ClientList *clients, int fd)
+/* Register a new connection and start a thread for it. */
+static void start_client_thread(ClientList *client_list, int client_socket)
 {
-    int id = cl_add(clients, fd);
-    if (id < 0) {
-        LOG_WARN("server full, refusing connection");
-        (void)net_send_line(fd, "! Server is full, try again later");
-        close(fd);
+    int id = client_list_add(client_list, client_socket);
+    if (id == -1) {
+        LOG_WARNING("server full, refusing a connection");
+        send_line(client_socket, "! Server is full, try again later");
+        close(client_socket);
         return;
     }
 
+    /* The Session must live as long as the thread does, so it goes on the
+     * heap (malloc), not on this function's stack. The thread frees it. */
     Session *session = malloc(sizeof *session);
     if (session == NULL) {
         LOG_ERROR("out of memory");
-        cl_remove(clients, id);
-        close(fd);
+        client_list_remove(client_list, id);
+        close(client_socket);
         return;
     }
-    session->clients = clients;
+    session->client_list = client_list;
     session->id = id;
-    session->fd = fd;
+    session->socket = client_socket;
+    line_reader_init(&session->reader);
 
     pthread_t thread;
-    int rc = pthread_create(&thread, NULL, client_thread, session);
-    if (rc != 0) {
-        LOG_ERROR("pthread_create: %s", strerror(rc));
+    int error = pthread_create(&thread, NULL, handle_client, session);
+    if (error != 0) {
+        LOG_ERROR("cannot start thread: %s", strerror(error));
         free(session);
-        cl_remove(clients, id);
-        close(fd);
+        client_list_remove(client_list, id);
+        close(client_socket);
         return;
     }
-    pthread_detach(thread); /* nobody joins it; it cleans up after itself */
+    /* Detached: the thread cleans up by itself when it ends, and nobody
+     * has to wait for it with pthread_join(). */
+    pthread_detach(thread);
 }
 
 int main(int argc, char **argv)
 {
-    uint16_t port = CHAT_DEFAULT_PORT;
-    if (argc > 2 || (argc == 2 && !net_parse_port(argv[1], &port))) {
-        fprintf(stderr, "usage: %s [port]   (port 1-65535, default %d)\n",
-                argv[0], CHAT_DEFAULT_PORT);
+    uint16_t port = DEFAULT_PORT;
+    if (argc > 2 || (argc == 2 && !parse_port(argv[1], &port))) {
+        fprintf(stderr, "usage: %s [port]   (1-65535, default %d)\n", argv[0], DEFAULT_PORT);
         return EXIT_FAILURE;
     }
 
-    /* Writing to a socket the peer already closed raises SIGPIPE, which
-     * would kill the whole server. Ignore it and handle the error code. */
+    /* Sending to a user who just disconnected raises the signal SIGPIPE,
+     * which would kill the whole server. Ignoring it makes send() return
+     * an error instead, which we already handle. */
     signal(SIGPIPE, SIG_IGN);
 
-    int listen_fd = net_listen(port);
-    if (listen_fd < 0) {
+    int server_socket = create_server_socket(port);
+    if (server_socket < 0) {
         return EXIT_FAILURE;
     }
 
-    ClientList clients;
-    cl_init(&clients);
-    LOG_INFO("listening on port %u (max %d clients)", (unsigned)port, CHAT_MAX_CLIENTS);
+    ClientList client_list;
+    client_list_init(&client_list);
+    LOG_INFO("listening on port %u (max %d users)", (unsigned)port, MAX_CLIENTS);
 
+    /* 4. accept(): wait for the next user, then hand them to a thread. */
     for (;;) {
-        int fd = accept(listen_fd, NULL, NULL);
-        if (fd < 0) {
+        int client_socket = accept(server_socket, NULL, NULL);
+        if (client_socket < 0) {
             if (errno != EINTR) {
-                LOG_WARN("accept: %s", strerror(errno));
+                LOG_WARNING("accept: %s", strerror(errno));
             }
             continue;
         }
-        start_session(&clients, fd);
+        start_client_thread(&client_list, client_socket);
     }
 }

@@ -1,122 +1,132 @@
-/**
- * @file client_list.c
- * @brief Mutex-protected table of connected clients. See client_list.h.
+/*
+ * client_list.c - The server's list of connected users.
+ *
+ * Every public function follows the same pattern:
+ *     pthread_mutex_lock(&list->lock);
+ *     ... read or change list->clients ...
+ *     pthread_mutex_unlock(&list->lock);
+ * so only one thread at a time can touch the list. See client_list.h.
  */
 #include "client_list.h"
 
 #include <stdio.h>
 #include <string.h>
-#include <strings.h>
+#include <strings.h> /* strcasecmp: compare strings ignoring case */
 
 #include "log.h"
 #include "net.h"
 
-/* All helpers below named *_locked expect the caller to hold list->lock. */
-
-static bool valid_id(int id)
+/* True if id is a valid slot number. */
+static bool is_valid_id(int id)
 {
-    return id >= 0 && id < CHAT_MAX_CLIENTS;
+    return id >= 0 && id < MAX_CLIENTS;
 }
 
-/* Id of the client called name, ignoring slot except_id; -1 if none. */
-static int find_locked(const ClientList *list, const char *name, int except_id)
+/* Find the user called name, ignoring the slot skip_id (-1 = ignore none).
+ * Returns the id, or -1 if not found.
+ * IMPORTANT: the caller must already hold list->lock. */
+static int find_by_name(const ClientList *list, const char *name, int skip_id)
 {
-    for (int i = 0; i < CHAT_MAX_CLIENTS; i++) {
-        if (i != except_id && list->slots[i].used &&
-            strcasecmp(list->slots[i].name, name) == 0) {
-            return i;
+    for (int id = 0; id < MAX_CLIENTS; id++) {
+        const Client *client = &list->clients[id];
+        if (id != skip_id && client->in_use && strcasecmp(client->name, name) == 0) {
+            return id;
         }
     }
     return -1;
 }
 
-void cl_init(ClientList *list)
+void client_list_init(ClientList *list)
 {
-    memset(list->slots, 0, sizeof list->slots);
+    memset(list->clients, 0, sizeof list->clients); /* every slot free */
     pthread_mutex_init(&list->lock, NULL);
 }
 
-void cl_destroy(ClientList *list)
+void client_list_destroy(ClientList *list)
 {
     pthread_mutex_destroy(&list->lock);
 }
 
-int cl_add(ClientList *list, int fd)
+int client_list_add(ClientList *list, int socket)
 {
-    int id = -1;
     pthread_mutex_lock(&list->lock);
-    for (int i = 0; i < CHAT_MAX_CLIENTS; i++) {
-        if (!list->slots[i].used) {
-            id = i;
+
+    /* Find the first free slot. */
+    int new_id = -1;
+    for (int id = 0; id < MAX_CLIENTS; id++) {
+        if (!list->clients[id].in_use) {
+            new_id = id;
             break;
         }
     }
-    if (id >= 0) {
-        ClientSlot *slot = &list->slots[id];
-        slot->used = true;
-        slot->fd = fd;
-        /* "guest<id>" is unique unless a user already took that exact
-         * name; in that case add a suffix until it is free. */
-        snprintf(slot->name, sizeof slot->name, "guest%d", id);
-        for (int n = 1; find_locked(list, slot->name, id) >= 0; n++) {
-            snprintf(slot->name, sizeof slot->name, "guest%d_%d", id, n);
+
+    if (new_id != -1) {
+        Client *client = &list->clients[new_id];
+        client->in_use = true;
+        client->socket = socket;
+        snprintf(client->name, sizeof client->name, "guest%d", new_id);
+
+        /* Someone could already have chosen "guest3" with /nick. In that
+         * case try "guest3_1", "guest3_2", ... until the name is free. */
+        for (int n = 1; find_by_name(list, client->name, new_id) != -1; n++) {
+            snprintf(client->name, sizeof client->name, "guest%d_%d", new_id, n);
         }
     }
+
     pthread_mutex_unlock(&list->lock);
-    return id;
+    return new_id;
 }
 
-void cl_remove(ClientList *list, int id)
+void client_list_remove(ClientList *list, int id)
 {
-    if (!valid_id(id)) {
+    if (!is_valid_id(id)) {
         return;
     }
     pthread_mutex_lock(&list->lock);
-    memset(&list->slots[id], 0, sizeof list->slots[id]);
+    memset(&list->clients[id], 0, sizeof list->clients[id]); /* slot free again */
     pthread_mutex_unlock(&list->lock);
 }
 
-ClResult cl_rename(ClientList *list, int id, const char *new_name)
+RenameResult client_list_rename(ClientList *list, int id, const char *new_name)
 {
-    if (!valid_id(id) || new_name == NULL || strlen(new_name) > CHAT_NAME_MAX) {
-        return CL_INVALID;
+    if (!is_valid_id(id) || new_name == NULL || strlen(new_name) > MAX_NAME_LENGTH) {
+        return RENAME_INVALID;
     }
-    ClResult result = CL_OK;
+
     pthread_mutex_lock(&list->lock);
-    if (!list->slots[id].used) {
-        result = CL_INVALID;
+    RenameResult result;
+    if (!list->clients[id].in_use) {
+        result = RENAME_INVALID;
+    } else if (find_by_name(list, new_name, id) != -1) {
+        result = RENAME_NAME_TAKEN; /* someone else already has it */
     } else {
-        if (find_locked(list, new_name, id) >= 0) {
-            result = CL_NAME_TAKEN;
-        } else {
-            snprintf(list->slots[id].name, sizeof list->slots[id].name, "%s", new_name);
-        }
+        snprintf(list->clients[id].name, sizeof list->clients[id].name, "%s", new_name);
+        result = RENAME_OK;
     }
     pthread_mutex_unlock(&list->lock);
     return result;
 }
 
-bool cl_get_name(ClientList *list, int id, char *out, size_t cap)
+bool client_list_get_name(ClientList *list, int id, char *name_out, size_t size)
 {
-    if (!valid_id(id) || out == NULL || cap == 0) {
+    if (!is_valid_id(id) || name_out == NULL || size == 0) {
         return false;
     }
-    bool found = false;
     pthread_mutex_lock(&list->lock);
-    if (list->slots[id].used) {
-        snprintf(out, cap, "%s", list->slots[id].name);
-        found = true;
+    bool found = list->clients[id].in_use;
+    if (found) {
+        snprintf(name_out, size, "%s", list->clients[id].name);
     }
     pthread_mutex_unlock(&list->lock);
     return found;
 }
 
-size_t cl_count(ClientList *list)
+size_t client_list_count(ClientList *list)
 {
     size_t count = 0;
     pthread_mutex_lock(&list->lock);
-    for (int i = 0; i < CHAT_MAX_CLIENTS; i++) {
-        if (list->slots[i].used) {
+    for (int id = 0; id < MAX_CLIENTS; id++) {
+        if (list->clients[id].in_use) {
             count++;
         }
     }
@@ -124,22 +134,26 @@ size_t cl_count(ClientList *list)
     return count;
 }
 
-void cl_names(ClientList *list, char *out, size_t cap)
+void client_list_all_names(ClientList *list, char *names_out, size_t size)
 {
-    if (out == NULL || cap == 0) {
+    if (names_out == NULL || size == 0) {
         return;
     }
-    out[0] = '\0';
-    size_t used = 0;
+    names_out[0] = '\0';
+    size_t used = 0; /* characters written so far */
+
     pthread_mutex_lock(&list->lock);
-    for (int i = 0; i < CHAT_MAX_CLIENTS; i++) {
-        if (!list->slots[i].used) {
+    for (int id = 0; id < MAX_CLIENTS; id++) {
+        if (!list->clients[id].in_use) {
             continue;
         }
-        int written = snprintf(out + used, cap - used, "%s%s",
-                               used == 0 ? "" : ", ", list->slots[i].name);
-        if (written < 0 || (size_t)written >= cap - used) {
-            out[used] = '\0'; /* drop the half-written name */
+        const char *separator = (used == 0) ? "" : ", ";
+        int written = snprintf(names_out + used, size - used, "%s%s",
+                               separator, list->clients[id].name);
+        if (written < 0 || (size_t)written >= size - used) {
+            /* Not enough room: snprintf wrote half a name, so cut the
+             * string back to the end of the last complete name. */
+            names_out[used] = '\0';
             break;
         }
         used += (size_t)written;
@@ -147,28 +161,41 @@ void cl_names(ClientList *list, char *out, size_t cap)
     pthread_mutex_unlock(&list->lock);
 }
 
-void cl_broadcast(ClientList *list, int except_id, const char *line)
+void client_list_send_to_all(ClientList *list, int skip_id, const char *line)
 {
     pthread_mutex_lock(&list->lock);
-    for (int i = 0; i < CHAT_MAX_CLIENTS; i++) {
-        if (list->slots[i].used && i != except_id) {
-            if (net_send_line(list->slots[i].fd, line) != 0) {
-                /* The receiver's own thread will see the broken socket
-                 * and clean up; here we only note it. */
-                LOG_WARN("send to %s failed", list->slots[i].name);
-            }
+    for (int id = 0; id < MAX_CLIENTS; id++) {
+        Client *client = &list->clients[id];
+        if (client->in_use && id != skip_id && !send_line(client->socket, line)) {
+            /* That user's own thread will notice the broken connection
+             * and remove them; here we only note it. */
+            LOG_WARNING("could not send to %s", client->name);
         }
     }
     pthread_mutex_unlock(&list->lock);
 }
 
-bool cl_send_to_name(ClientList *list, const char *name, const char *line)
+bool client_list_send_to_one(ClientList *list, const char *name, const char *line)
 {
-    bool sent = false;
     pthread_mutex_lock(&list->lock);
-    int id = find_locked(list, name, -1);
-    if (id >= 0) {
-        sent = net_send_line(list->slots[id].fd, line) == 0;
+    int id = find_by_name(list, name, -1);
+    bool sent = (id != -1) && send_line(list->clients[id].socket, line);
+    pthread_mutex_unlock(&list->lock);
+    return sent;
+}
+
+bool client_list_send_file(ClientList *list, const char *receiver, const char *sender,
+                           const char *filename, const char *data, size_t size)
+{
+    char header[MAX_OUTPUT_LENGTH];
+    snprintf(header, sizeof header, "/file %s %s %zu", sender, filename, size);
+
+    pthread_mutex_lock(&list->lock);
+    int id = find_by_name(list, receiver, -1);
+    bool sent = false;
+    if (id != -1) {
+        int socket = list->clients[id].socket;
+        sent = send_line(socket, header) && send_all_bytes(socket, data, size);
     }
     pthread_mutex_unlock(&list->lock);
     return sent;

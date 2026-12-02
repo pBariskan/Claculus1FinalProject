@@ -1,15 +1,20 @@
-/**
- * @file client.c
- * @brief Terminal chat client.
+/*
+ * client.c - The chat program each user runs.
  *
  * Usage: chat_client [host] [port] [nickname]
  *
- * Two threads, because two things can happen at any moment:
- *   - main thread:     waits for the user to type, sends each line;
- *   - receiver thread: waits for the server, prints each line.
- * With a single thread, a message from someone else could only appear
- * after you pressed Enter.
+ * WHY TWO THREADS: two things can happen at any moment, and each one
+ * makes the program wait:
+ *
+ *   main thread       waits for the user to type a line (fgets), then
+ *                     sends it to the server.
+ *   receiver thread   waits for the server (read_line), then prints what
+ *                     arrived or saves a received file.
+ *
+ * With only one thread, a message from someone else could only appear
+ * after you pressed Enter, because the program would be stuck in fgets().
  */
+#include <errno.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdatomic.h>
@@ -17,70 +22,190 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "config.h"
-#include "log.h"
 #include "net.h"
 #include "protocol.h"
 
-/* Set by the main thread before it sends /quit, so the receiver knows
- * the coming disconnect is expected. */
-static atomic_bool g_quitting = false;
+/* Set to true by the main thread just before it leaves on purpose, so the
+ * receiver thread knows that the coming disconnect is expected.
+ * "atomic" makes it safe to read and write from two threads at once. */
+static atomic_bool user_is_quitting = false;
 
-static void *receiver_thread(void *arg)
+/* ---------------------------------------------------------------------
+ * Receiving (runs in the receiver thread)
+ * ------------------------------------------------------------------ */
+
+/* The server announced a file with "/file <sender> <filename> <size>";
+ * read its bytes and save them in the downloads folder. */
+static bool receive_file(LineReader *reader, int socket, const Command *file_info)
 {
-    int fd = *(int *)arg;
-    LineReader reader;
-    lr_init(&reader);
-    char line[CHAT_LINE_MAX + 1];
-
-    for (;;) {
-        LrStatus status = lr_read_line(&reader, fd, line, sizeof line);
-        if (status == LR_LINE) {
-            printf("%s\n", line);
-            fflush(stdout);
-        } else if (status == LR_EOF || status == LR_ERROR) {
-            break;
-        }
-        /* LR_TOO_LONG: the server never sends those; skip quietly. */
+    char *data = malloc(file_info->file_size + 1); /* +1: never malloc(0) */
+    if (data == NULL) {
+        return false;
+    }
+    if (read_bytes(reader, socket, data, file_info->file_size) != READ_OK) {
+        free(data);
+        return false;
     }
 
-    if (!atomic_load(&g_quitting)) {
-        /* The server went away while the user may be typing: the main
-         * thread is stuck in fgets(), so end the program from here. */
+    /* Create the folder if it does not exist yet (EEXIST = already there). */
+    if (mkdir(DOWNLOAD_FOLDER, 0755) != 0 && errno != EEXIST) {
+        printf("! Could not create the %s folder\n", DOWNLOAD_FOLDER);
+        free(data);
+        return true; /* the connection itself is fine */
+    }
+
+    /* file_info->filename was checked by parse_command(), so it cannot
+     * contain '/' or start with '.', and the file stays inside the folder. */
+    char path[sizeof DOWNLOAD_FOLDER + MAX_FILENAME_LENGTH + 2];
+    snprintf(path, sizeof path, "%s/%s", DOWNLOAD_FOLDER, file_info->filename);
+
+    FILE *file = fopen(path, "wb");
+    if (file != NULL && fwrite(data, 1, file_info->file_size, file) == file_info->file_size) {
+        printf("* Received %s (%zu bytes) from %s, saved as %s\n", file_info->filename,
+               file_info->file_size, file_info->target_name, path);
+    } else {
+        printf("! Could not save %s\n", path);
+    }
+    if (file != NULL) {
+        fclose(file);
+    }
+    free(data);
+    return true;
+}
+
+static void *receiver_thread(void *argument)
+{
+    int socket = *(int *)argument;
+    LineReader reader;
+    line_reader_init(&reader);
+    char line[MAX_LINE_LENGTH + 1];
+
+    for (;;) {
+        ReadResult result = read_line(&reader, socket, line);
+        if (result == READ_CLOSED || result == READ_ERROR) {
+            break;
+        }
+        if (result != READ_OK) {
+            continue; /* the server never sends too-long lines */
+        }
+
+        /* A line starting with "/file" means file bytes follow. Normal
+         * chat lines from the server start with '*', '!' or '['. */
+        Command command;
+        if (parse_command(line, &command) == PARSE_OK && command.type == CMD_FILE) {
+            if (!receive_file(&reader, socket, &command)) {
+                break;
+            }
+        } else {
+            printf("%s\n", line);
+        }
+        fflush(stdout); /* show it now, even without a newline from the user */
+    }
+
+    if (!atomic_load(&user_is_quitting)) {
+        /* The server went away by itself. The main thread is stuck
+         * waiting in fgets(), so end the whole program from here. */
         printf("* Disconnected from server\n");
         exit(EXIT_SUCCESS);
     }
     return NULL;
 }
 
-/* Strip the newline fgets leaves; false if the line did not fit. */
-static bool chomp(char *line)
+/* ---------------------------------------------------------------------
+ * Sending a file (runs in the main thread)
+ * ------------------------------------------------------------------ */
+
+/* Handle "/send <name> <path>": read the file from disk and send it as
+ * "/file <name> <filename> <size>" followed by the bytes. */
+static void send_file(int socket, const char *arguments)
 {
-    size_t len = strlen(line);
-    if (len > 0 && line[len - 1] == '\n') {
-        line[len - 1] = '\0';
-        return true;
+    /* Split arguments into the receiver's name and the file path. */
+    char receiver[MAX_NAME_LENGTH + 1];
+    const char *path = arguments;
+    while (*path == ' ') {
+        path++;
     }
-    return feof(stdin) != 0; /* last line of input without a newline */
+    size_t name_length = strcspn(path, " ");
+    if (name_length == 0 || name_length > MAX_NAME_LENGTH) {
+        printf("! Usage: /send <name> <file>\n");
+        return;
+    }
+    memcpy(receiver, path, name_length);
+    receiver[name_length] = '\0';
+    path += name_length;
+    while (*path == ' ') {
+        path++;
+    }
+    if (!is_valid_name(receiver) || *path == '\0') {
+        printf("! Usage: /send <name> <file>\n");
+        return;
+    }
+
+    /* The receiver only gets the file's name, not its folders. */
+    const char *last_slash = strrchr(path, '/');
+    const char *filename = (last_slash != NULL) ? last_slash + 1 : path;
+    if (!is_valid_filename(filename)) {
+        printf("! %s\n", parse_error_message(PARSE_INVALID_FILENAME));
+        return;
+    }
+
+    /* "~/Desktop/a.pdf" means a file in the user's home folder. The shell
+     * normally expands "~", but here we read the path ourselves. */
+    char full_path[1024];
+    const char *home = getenv("HOME");
+    if (strncmp(path, "~/", 2) == 0 && home != NULL) {
+        snprintf(full_path, sizeof full_path, "%s/%s", home, path + 2);
+        path = full_path;
+    }
+
+    FILE *file = fopen(path, "rb");
+    if (file == NULL) {
+        printf("! Cannot open %s: %s\n", path, strerror(errno));
+        return;
+    }
+
+    /* Find the size: jump to the end and ask where we are. */
+    fseek(file, 0, SEEK_END);
+    long size = ftell(file);
+    rewind(file);
+    if (size < 0 || size > MAX_FILE_SIZE) {
+        printf("! The file must be at most %d MB\n", MAX_FILE_SIZE / (1024 * 1024));
+        fclose(file);
+        return;
+    }
+
+    char *data = malloc((size_t)size + 1);
+    bool read_ok = data != NULL && fread(data, 1, (size_t)size, file) == (size_t)size;
+    fclose(file);
+    if (!read_ok) {
+        printf("! Cannot read %s\n", path);
+        free(data);
+        return;
+    }
+
+    char header[MAX_OUTPUT_LENGTH];
+    snprintf(header, sizeof header, "/file %s %s %ld", receiver, filename, size);
+    if (!send_line(socket, header) || !send_all_bytes(socket, data, (size_t)size)) {
+        printf("! Sending failed\n");
+    }
+    free(data);
 }
 
-/* Throw away the rest of an over-long input line. */
-static void discard_rest_of_line(void)
-{
-    int c;
-    while ((c = getchar()) != '\n' && c != EOF) {
-    }
-}
+/* ---------------------------------------------------------------------
+ * Main: connect, start the receiver, then send what the user types
+ * ------------------------------------------------------------------ */
 
 int main(int argc, char **argv)
 {
-    const char *host = CHAT_DEFAULT_HOST;
-    uint16_t port = CHAT_DEFAULT_PORT;
-    const char *nick = NULL;
+    const char *host = DEFAULT_HOST;
+    uint16_t port = DEFAULT_PORT;
+    const char *nickname = NULL;
 
-    if (argc > 4 || (argc >= 3 && !net_parse_port(argv[2], &port))) {
+    if (argc > 4 || (argc >= 3 && !parse_port(argv[2], &port))) {
         fprintf(stderr, "usage: %s [host] [port] [nickname]\n", argv[0]);
         return EXIT_FAILURE;
     }
@@ -88,63 +213,83 @@ int main(int argc, char **argv)
         host = argv[1];
     }
     if (argc == 4) {
-        nick = argv[3];
-        if (!protocol_valid_name(nick)) {
-            fprintf(stderr, "%s\n", protocol_status_str(PARSE_INVALID_NAME));
+        nickname = argv[3];
+        if (!is_valid_name(nickname)) {
+            fprintf(stderr, "%s\n", parse_error_message(PARSE_INVALID_NAME));
             return EXIT_FAILURE;
         }
     }
 
-    signal(SIGPIPE, SIG_IGN);
+    signal(SIGPIPE, SIG_IGN); /* see the same line in server.c */
 
-    int fd = net_connect(host, port);
-    if (fd < 0) {
+    int socket = connect_to_server(host, port);
+    if (socket < 0) {
         fprintf(stderr, "Could not connect to %s:%u. Is the server running?\n",
                 host, (unsigned)port);
         return EXIT_FAILURE;
     }
 
     pthread_t receiver;
-    int rc = pthread_create(&receiver, NULL, receiver_thread, &fd);
-    if (rc != 0) {
-        fprintf(stderr, "pthread_create: %s\n", strerror(rc));
-        close(fd);
+    int error = pthread_create(&receiver, NULL, receiver_thread, &socket);
+    if (error != 0) {
+        fprintf(stderr, "Cannot start thread: %s\n", strerror(error));
+        close(socket);
         return EXIT_FAILURE;
     }
 
-    if (nick != NULL) {
-        char cmd[CHAT_OUT_MAX];
-        snprintf(cmd, sizeof cmd, "/nick %s", nick);
-        (void)net_send_line(fd, cmd);
+    if (nickname != NULL) {
+        char command[MAX_OUTPUT_LENGTH];
+        snprintf(command, sizeof command, "/nick %s", nickname);
+        send_line(socket, command);
     }
 
-    char line[CHAT_LINE_MAX + 2]; /* text + '\n' + '\0' */
+    char line[MAX_LINE_LENGTH + 2]; /* text + '\n' + '\0' */
     while (fgets(line, sizeof line, stdin) != NULL) {
-        if (!chomp(line)) {
-            discard_rest_of_line();
-            fprintf(stderr, "! Message too long (max %d characters)\n", CHAT_LINE_MAX);
+        /* fgets keeps the '\n'. No '\n' means the line did not fit. */
+        size_t length = strlen(line);
+        if (length > 0 && line[length - 1] == '\n') {
+            line[length - 1] = '\0';
+        } else if (!feof(stdin)) {
+            int c;
+            while ((c = getchar()) != '\n' && c != EOF) {
+                /* throw away the rest of the too-long line */
+            }
+            printf("! Message too long (max %d characters)\n", MAX_LINE_LENGTH);
             continue;
         }
-        Command cmd;
-        bool is_quit = protocol_parse(line, &cmd) == PARSE_OK && cmd.type == CMD_QUIT;
-        if (is_quit) {
-            atomic_store(&g_quitting, true);
+
+        if (strncmp(line, "/send ", 6) == 0) {
+            send_file(socket, line + 6);
+            continue;
         }
-        if (net_send_line(fd, line) != 0 || is_quit) {
+        if (strncmp(line, "/file", 5) == 0) {
+            /* Typed by hand, the server would wait for file bytes that
+             * never come. Only send_file() may create this command. */
+            printf("! Use /send <name> <file> to send a file\n");
+            continue;
+        }
+
+        Command command;
+        bool is_quit = parse_command(line, &command) == PARSE_OK && command.type == CMD_QUIT;
+        if (is_quit) {
+            atomic_store(&user_is_quitting, true);
+        }
+        if (!send_line(socket, line) || is_quit) {
             break;
         }
     }
 
-    /* Ctrl-D (end of input) also means leaving. */
-    if (!atomic_load(&g_quitting)) {
-        atomic_store(&g_quitting, true);
-        (void)net_send_line(fd, "/quit");
+    /* End of input (Ctrl-D) also means leaving. */
+    if (!atomic_load(&user_is_quitting)) {
+        atomic_store(&user_is_quitting, true);
+        send_line(socket, "/quit");
     }
 
     /* The server answers /quit by closing the connection, which ends the
-     * receiver thread. shutdown() makes sure it ends even if it does not. */
-    shutdown(fd, SHUT_WR);
+     * receiver thread. shutdown() tells the server we will send nothing
+     * more; then we wait for the receiver thread to finish. */
+    shutdown(socket, SHUT_WR);
     pthread_join(receiver, NULL);
-    close(fd);
+    close(socket);
     return EXIT_SUCCESS;
 }

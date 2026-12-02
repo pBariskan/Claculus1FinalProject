@@ -1,40 +1,41 @@
-/**
- * @file config.h
- * @brief Compile-time limits and defaults shared by server, client and tests.
+/*
+ * config.h - All limits and default settings of the program, in one place.
  *
- * Every limit lives here so that buffers, validation and tests all agree.
- * Any value can be overridden at build time, e.g. -DCHAT_MAX_CLIENTS=64.
+ * Every buffer size, every validation rule and every test uses these
+ * constants, so changing a limit here changes it everywhere at once.
  */
-#ifndef CHAT_CONFIG_H
-#define CHAT_CONFIG_H
+#ifndef CONFIG_H
+#define CONFIG_H
 
-#ifndef CHAT_DEFAULT_PORT
-#define CHAT_DEFAULT_PORT 5555
-#endif
+/* Where the server listens and where the client connects by default. */
+#define DEFAULT_PORT 5555
+#define DEFAULT_HOST "127.0.0.1"
 
-#ifndef CHAT_DEFAULT_HOST
-#define CHAT_DEFAULT_HOST "127.0.0.1"
-#endif
+/* How many users can be connected to the server at the same time. */
+#define MAX_CLIENTS 32
 
-/** Maximum number of users connected at the same time. */
-#ifndef CHAT_MAX_CLIENTS
-#define CHAT_MAX_CLIENTS 32
-#endif
+/* Longest allowed nickname (without the '\0' at the end of the string). */
+#define MAX_NAME_LENGTH 16
 
-/** Maximum length of a nickname, without the terminating '\0'. */
-#ifndef CHAT_NAME_MAX
-#define CHAT_NAME_MAX 16
-#endif
+/* Longest allowed line of text, i.e. one chat message or one command. */
+#define MAX_LINE_LENGTH 512
 
-/** Maximum length of one protocol line, without the trailing newline. */
-#ifndef CHAT_LINE_MAX
-#define CHAT_LINE_MAX 512
-#endif
+/* Size of a buffer for one outgoing line: the text plus a prefix such as
+ * "[PM from alice] ". */
+#define MAX_OUTPUT_LENGTH (MAX_LINE_LENGTH + 64)
 
-/** Size of a buffer that holds one formatted outgoing line plus a prefix. */
-#define CHAT_OUT_MAX (CHAT_LINE_MAX + 64)
+/* Longest allowed file name (just the name, e.g. "notes.pdf", no folders). */
+#define MAX_FILENAME_LENGTH 64
 
-/** Pending connections the kernel queues before accept(). */
-#define CHAT_BACKLOG 16
+/* Largest file that can be sent: 10 MB. The server keeps the whole file
+ * in memory while forwarding it, so this also limits memory use. */
+#define MAX_FILE_SIZE (10 * 1024 * 1024)
 
-#endif /* CHAT_CONFIG_H */
+/* Folder (relative to where the client runs) where received files go. */
+#define DOWNLOAD_FOLDER "downloads"
+
+/* How many connections may wait in the queue before the server calls
+ * accept() on them. */
+#define CONNECTION_QUEUE_LENGTH 16
+
+#endif /* CONFIG_H */

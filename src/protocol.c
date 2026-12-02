@@ -1,61 +1,71 @@
-/**
- * @file protocol.c
- * @brief Parsing and validation of user input. See protocol.h.
+/*
+ * protocol.c - Checking user input and turning it into a Command.
+ * See protocol.h for the list of commands.
  */
 #include "protocol.h"
 
 #include <assert.h>
 #include <ctype.h>
+#include <stdlib.h>
 #include <string.h>
 
-/* Copy src into a buffer of size cap, always NUL-terminating. */
-static void copy_str(char *dst, size_t cap, const char *src, size_t len)
+/* ---------------------------------------------------------------------
+ * Small text helpers
+ * ------------------------------------------------------------------ */
+
+/* Return a pointer to the first character of text that is not a space. */
+static const char *skip_spaces(const char *text)
 {
-    if (len >= cap) {
-        len = cap - 1;
+    while (*text != '\0' && isspace((unsigned char)*text)) {
+        text++;
     }
-    memcpy(dst, src, len);
-    dst[len] = '\0';
+    return text;
 }
 
-static const char *skip_spaces(const char *s)
+/* Copy the first word of text into word_out (which has room for
+ * word_size characters including '\0').
+ * Returns a pointer to where the next word starts, or NULL if the word
+ * was too long to fit (we report that instead of silently cutting it). */
+static const char *read_word(const char *text, char *word_out, size_t word_size)
 {
-    while (*s != '\0' && isspace((unsigned char)*s)) {
-        s++;
+    text = skip_spaces(text);
+    size_t length = 0;
+    while (text[length] != '\0' && !isspace((unsigned char)text[length])) {
+        length++;
     }
-    return s;
+    if (length >= word_size) {
+        return NULL;
+    }
+    memcpy(word_out, text, length);
+    word_out[length] = '\0';
+    return skip_spaces(text + length);
 }
 
-/* Length of s once trailing whitespace is ignored. */
-static size_t trimmed_len(const char *s)
+/* Copy text into text_out without the spaces at its end. */
+static void copy_without_trailing_spaces(char *text_out, const char *text)
 {
-    size_t len = strlen(s);
-    while (len > 0 && isspace((unsigned char)s[len - 1])) {
-        len--;
+    size_t length = strlen(text);
+    while (length > 0 && isspace((unsigned char)text[length - 1])) {
+        length--;
     }
-    return len;
+    memcpy(text_out, text, length);
+    text_out[length] = '\0';
 }
 
-/* Length of the first word of s (up to whitespace or end). */
-static size_t word_len(const char *s)
-{
-    size_t len = 0;
-    while (s[len] != '\0' && !isspace((unsigned char)s[len])) {
-        len++;
-    }
-    return len;
-}
+/* ---------------------------------------------------------------------
+ * Validation
+ * ------------------------------------------------------------------ */
 
-bool protocol_valid_name(const char *name)
+bool is_valid_name(const char *name)
 {
     if (name == NULL) {
         return false;
     }
-    size_t len = strlen(name);
-    if (len == 0 || len > CHAT_NAME_MAX) {
+    size_t length = strlen(name);
+    if (length == 0 || length > MAX_NAME_LENGTH) {
         return false;
     }
-    for (size_t i = 0; i < len; i++) {
+    for (size_t i = 0; i < length; i++) {
         unsigned char c = (unsigned char)name[i];
         if (!isalnum(c) && c != '_' && c != '-') {
             return false;
@@ -64,11 +74,26 @@ bool protocol_valid_name(const char *name)
     return true;
 }
 
-void protocol_sanitize(char *text)
+bool is_valid_filename(const char *filename)
 {
-    if (text == NULL) {
-        return;
+    if (filename == NULL) {
+        return false;
     }
+    size_t length = strlen(filename);
+    if (length == 0 || length > MAX_FILENAME_LENGTH || filename[0] == '.') {
+        return false;
+    }
+    for (size_t i = 0; i < length; i++) {
+        unsigned char c = (unsigned char)filename[i];
+        if (!isalnum(c) && c != '.' && c != '_' && c != '-') {
+            return false; /* this also rejects '/', so no folders */
+        }
+    }
+    return true;
+}
+
+void remove_control_characters(char *text)
+{
     for (; *text != '\0'; text++) {
         if (iscntrl((unsigned char)*text)) {
             *text = '?';
@@ -76,108 +101,156 @@ void protocol_sanitize(char *text)
     }
 }
 
-/* Parse the arguments of "/nick <name>". */
-static ParseStatus parse_nick(const char *args, Command *out)
+/* Turn "1234" into 1234. Only plain digits are accepted, and the value
+ * must not be above MAX_FILE_SIZE. */
+static bool parse_file_size(const char *text, size_t *size_out)
 {
-    size_t len = trimmed_len(args);
-    if (len == 0) {
+    if (*text == '\0' || strlen(text) > 9) { /* 9 digits is far above 10 MB */
+        return false;
+    }
+    for (const char *c = text; *c != '\0'; c++) {
+        if (!isdigit((unsigned char)*c)) {
+            return false;
+        }
+    }
+    unsigned long value = strtoul(text, NULL, 10);
+    if (value > MAX_FILE_SIZE) {
+        return false;
+    }
+    *size_out = (size_t)value;
+    return true;
+}
+
+/* ---------------------------------------------------------------------
+ * One function per command that takes arguments.
+ * "arguments" is the rest of the line after the command word.
+ * ------------------------------------------------------------------ */
+
+/* /nick <name> */
+static ParseResult parse_nick(const char *arguments, Command *command)
+{
+    if (*arguments == '\0') {
         return PARSE_MISSING_ARGUMENT;
     }
-    if (len > CHAT_NAME_MAX) {
-        return PARSE_INVALID_NAME;
+    const char *rest = read_word(arguments, command->target_name,
+                                 sizeof command->target_name);
+    if (rest == NULL || *rest != '\0' || !is_valid_name(command->target_name)) {
+        return PARSE_INVALID_NAME; /* too long, two words, or bad characters */
     }
-    copy_str(out->target, sizeof out->target, args, len);
-    if (!protocol_valid_name(out->target)) {
-        return PARSE_INVALID_NAME;
-    }
-    out->type = CMD_NICK;
+    command->type = CMD_NICK;
     return PARSE_OK;
 }
 
-/* Parse the arguments of "/msg <name> <text>". */
-static ParseStatus parse_msg(const char *args, Command *out)
+/* /msg <name> <text> */
+static ParseResult parse_msg(const char *arguments, Command *command)
 {
-    size_t name_len = word_len(args);
-    if (name_len == 0) {
+    if (*arguments == '\0') {
         return PARSE_MISSING_ARGUMENT;
     }
-    if (name_len > CHAT_NAME_MAX) {
+    const char *message = read_word(arguments, command->target_name,
+                                    sizeof command->target_name);
+    if (message == NULL || !is_valid_name(command->target_name)) {
         return PARSE_INVALID_NAME;
     }
-    copy_str(out->target, sizeof out->target, args, name_len);
-    if (!protocol_valid_name(out->target)) {
-        return PARSE_INVALID_NAME;
+    if (*message == '\0') {
+        return PARSE_MISSING_ARGUMENT; /* a name but no text */
     }
-
-    const char *text = skip_spaces(args + name_len);
-    size_t text_len = trimmed_len(text);
-    if (text_len == 0) {
-        return PARSE_MISSING_ARGUMENT;
-    }
-    copy_str(out->text, sizeof out->text, text, text_len);
-    protocol_sanitize(out->text);
-    out->type = CMD_MSG;
+    copy_without_trailing_spaces(command->text, message);
+    remove_control_characters(command->text);
+    command->type = CMD_MSG;
     return PARSE_OK;
 }
 
-ParseStatus protocol_parse(const char *line, Command *out)
+/* /file <name> <filename> <size> */
+static ParseResult parse_file(const char *arguments, Command *command)
 {
-    assert(line != NULL && out != NULL); /* programmer error, not user error */
+    char size_text[16];
 
-    memset(out, 0, sizeof *out);
+    const char *rest = read_word(arguments, command->target_name,
+                                 sizeof command->target_name);
+    if (rest == NULL || !is_valid_name(command->target_name)) {
+        return PARSE_INVALID_NAME;
+    }
+    rest = read_word(rest, command->filename, sizeof command->filename);
+    if (rest == NULL || !is_valid_filename(command->filename)) {
+        return PARSE_INVALID_FILENAME;
+    }
+    rest = read_word(rest, size_text, sizeof size_text);
+    if (rest == NULL || *rest != '\0' || !parse_file_size(size_text, &command->file_size)) {
+        return PARSE_INVALID_FILE_SIZE;
+    }
+    command->type = CMD_FILE;
+    return PARSE_OK;
+}
 
-    if (strlen(line) > CHAT_LINE_MAX) {
-        return PARSE_TOO_LONG;
+/* ---------------------------------------------------------------------
+ * The main entry point
+ * ------------------------------------------------------------------ */
+
+ParseResult parse_command(const char *line, Command *command)
+{
+    /* A NULL here is a bug in our own code, not a user mistake, so we use
+     * assert: it stops the program immediately during development. */
+    assert(line != NULL && command != NULL);
+
+    memset(command, 0, sizeof *command);
+
+    if (strlen(line) > MAX_LINE_LENGTH) {
+        return PARSE_LINE_TOO_LONG;
     }
 
-    const char *start = skip_spaces(line);
-    size_t len = trimmed_len(start);
-    if (len == 0) {
-        return PARSE_EMPTY;
+    line = skip_spaces(line);
+    if (*line == '\0') {
+        return PARSE_EMPTY_LINE;
     }
 
-    if (start[0] != '/') {
-        copy_str(out->text, sizeof out->text, start, len);
-        protocol_sanitize(out->text);
-        out->type = CMD_SAY;
+    /* No '/' at the start: an ordinary message for everyone. */
+    if (line[0] != '/') {
+        copy_without_trailing_spaces(command->text, line);
+        remove_control_characters(command->text);
+        command->type = CMD_SAY;
         return PARSE_OK;
     }
 
-    size_t cmd_len = word_len(start);
-    const char *args = skip_spaces(start + cmd_len);
+    /* Otherwise split off the command word, e.g. "/msg". */
+    char word[16];
+    const char *arguments = read_word(line, word, sizeof word);
+    if (arguments == NULL) {
+        return PARSE_UNKNOWN_COMMAND; /* command word is absurdly long */
+    }
 
-#define IS_CMD(name) (cmd_len == sizeof(name) - 1 && strncmp(start, (name), cmd_len) == 0)
-    if (IS_CMD("/nick")) {
-        return parse_nick(args, out);
+    if (strcmp(word, "/nick") == 0) {
+        return parse_nick(arguments, command);
     }
-    if (IS_CMD("/msg")) {
-        return parse_msg(args, out);
+    if (strcmp(word, "/msg") == 0) {
+        return parse_msg(arguments, command);
     }
-    if (IS_CMD("/list")) {
-        out->type = CMD_LIST;
+    if (strcmp(word, "/file") == 0) {
+        return parse_file(arguments, command);
+    }
+    if (strcmp(word, "/list") == 0) {
+        command->type = CMD_LIST;
         return PARSE_OK;
     }
-    if (IS_CMD("/help")) {
-        out->type = CMD_HELP;
+    if (strcmp(word, "/help") == 0) {
+        command->type = CMD_HELP;
         return PARSE_OK;
     }
-    if (IS_CMD("/quit")) {
-        out->type = CMD_QUIT;
+    if (strcmp(word, "/quit") == 0) {
+        command->type = CMD_QUIT;
         return PARSE_OK;
     }
-#undef IS_CMD
-
     return PARSE_UNKNOWN_COMMAND;
 }
 
-const char *protocol_status_str(ParseStatus status)
+const char *parse_error_message(ParseResult result)
 {
-    switch (status) {
+    switch (result) {
     case PARSE_OK:
         return "OK";
-    case PARSE_EMPTY:
+    case PARSE_EMPTY_LINE:
         return "Empty message";
-    case PARSE_TOO_LONG:
+    case PARSE_LINE_TOO_LONG:
         return "Message too long";
     case PARSE_UNKNOWN_COMMAND:
         return "Unknown command, type /help";
@@ -185,6 +258,10 @@ const char *protocol_status_str(ParseStatus status)
         return "Missing argument, type /help";
     case PARSE_INVALID_NAME:
         return "Names are 1-16 characters: letters, digits, _ or -";
+    case PARSE_INVALID_FILENAME:
+        return "File names are 1-64 characters: letters, digits, . _ or -";
+    case PARSE_INVALID_FILE_SIZE:
+        return "Invalid file size (max 10 MB)";
     }
     return "Unknown error";
 }
