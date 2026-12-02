@@ -1,0 +1,12 @@
+# Build environment. Create and activate it with:
+#   conda env create -f environment.yml
+#   conda activate c-chat
+name: c-chat
+channels:
+  - conda-forge
+dependencies:
+  - cmake>=3.16
+  - make
+  - c-compiler
+  - cxx-compiler
+  - gtest
